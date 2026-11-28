@@ -2,17 +2,20 @@
 
 Agents start with a starter kit of ten berries and one finished crate. Each
 iteration is a finite working day: time is spent picking whole berries or
-chopping whole wood from a shared, depletable commons. Berries are food and
-spoil outside storage; wood is slow to produce, slow to regrow, and used to
-build storage. Health is a whole-meal buffer. There is no money anywhere in the
-model. Prices are fractional berries-per-wood ratios, while goods themselves
-are always whole.
+chopping whole wood from a shared, depletable commons. Berry regrowth replaces
+the day's gap only after a three-day lag (and stops in winter), while wood
+regrows immediately and much more slowly. Berries are food and spoil outside
+storage; wood is slow to produce and is used to build storage and keep a
+cooking fire. Two raw berries or one cooked berry make a daily meal. Health is
+a whole-meal buffer. There is no money anywhere in the model. Prices are
+fractional berries-per-wood ratios, while goods themselves are always whole.
 
 The optional layers are deliberately small:
 
 - ``FEATURES.TRADE`` enables whole-unit barter at a berries-per-wood ratio.
 - ``FEATURES.STORAGE`` lets finished crates provide storage capacity.
 - ``FEATURES.SPOILAGE`` makes unprotected berries spoil.
+- ``FEATURES.FIREWOOD`` makes a cooking fire a recurring wood need.
 - ``FEATURES.GIFTING`` enables need-based whole-berry gifts.
 - ``FEATURES.TRUST`` adds public credit reputation.
 - ``FEATURES.RECIPROCITY`` turns gifts into soft zero-interest obligations.
@@ -26,6 +29,7 @@ resource, labour, and market engine.
 from __future__ import annotations
 
 import math
+from collections import deque
 from copy import deepcopy
 from pathlib import Path
 from random import Random
@@ -62,6 +66,7 @@ DEFAULT_FEATURES: dict[str, bool] = {
     "CREDIT": False,
     "STORAGE": True,
     "SPOILAGE": True,
+    "FIREWOOD": True,
     "TRUST": False,
     "RECIPROCITY": False,
     "SHOCKS": False,
@@ -80,7 +85,7 @@ DEFAULT_AGENT_SETTINGS: dict[str, Any] = {
     "WOOD_TIME_COST": 120.0,
     "MAX_HEALTH": 4,
     "STARTING_HEALTH": 4,
-    "FOOD_PER_ITERATION": 6,
+    "FOOD_PER_ITERATION": 2,
     "HEAL_PER_MEAL": 1,
     "STARVATION_RATE": 1,
     "STARTING_BERRIES": 10,
@@ -95,6 +100,9 @@ DEFAULT_AGENT_SETTINGS: dict[str, Any] = {
     "MAX_CRATES_TARGET": 2,
     "CHOICE_NOISE": 0.25,
     "EXPLORATION_RATE": 0.08,
+    # Crafting speed falls with this power of wood skill. With 2.0 a berry
+    # specialist at wood skill 0.45 needs far longer than a wood specialist.
+    "CRAFT_SKILL_EXPONENT": 2.0,
 }
 
 DEFAULT_RESOURCE_SETTINGS: dict[str, float] = {
@@ -102,6 +110,8 @@ DEFAULT_RESOURCE_SETTINGS: dict[str, float] = {
     "CAPACITY": 0,
     "REGENERATION": 0.0,
     "EXTRACTION_EFFICIENCY": 1.0,
+    # Whole days a day's regrowth waits before it appears on the commons.
+    "REGEN_LAG_DAYS": 0,
 }
 
 DEFAULT_COMMONS_MIN_DENSITY = 0.10
@@ -125,6 +135,16 @@ DEFAULT_STORAGE_SETTINGS: dict[str, float] = {
     "CRATE_USE_WEAR_FACTOR": 1.0,
     "WOOD_DECAY_CHANCE": 0.0,
     "STORED_SPOIL_RATE": 0.0,
+}
+
+DEFAULT_FIREWOOD_SETTINGS: dict[str, float] = {
+    # One whole wood block keeps a hearth burning for this many days.
+    "DAYS_PER_WOOD": 2,
+    # Whole nutrition units each berry provides raw and cooked. With a daily
+    # requirement of two units, two raw berries or one cooked berry make a
+    # full meal.
+    "RAW_NUTRITION_PER_BERRY": 1,
+    "COOKED_NUTRITION_PER_BERRY": 2,
 }
 
 DEFAULT_TRADE_SETTINGS: dict[str, float] = {
@@ -157,6 +177,7 @@ class Agent:
         specialisation_z: float = 0.0,
         crates: list[float] | None = None,
         price_belief: float = 5.0,
+        fire_days_remaining: int = 0,
     ) -> None:
         self.id = id
         self.berry_skill = float(berry_skill)
@@ -173,6 +194,9 @@ class Agent:
         self.wood = int(wood)
         self.crates: list[float] = [float(value) for value in (crates or [])]
         self.price_belief = float(price_belief)
+        # Remaining days of cooking fire. A wood block resets this to
+        # FIREWOOD.DAYS_PER_WOOD when it is burned.
+        self.fire_days_remaining = int(fire_days_remaining)
         # Per-villager taste for a days-of-food reserve. The world draws this
         # once at initialization so stocks differ across the population.
         self.reserve_days_preference = 0.0
@@ -267,6 +291,7 @@ class Agent:
             "crates": self.crate_count,
             "crate_durability": self.crate_durability,
             "craft_progress": self.craft_progress,
+            "fire_days_remaining": self.fire_days_remaining,
             "price_belief": self.price_belief,
             "trust": self.trust,
             "defaults": self.defaults,
@@ -315,8 +340,15 @@ class SubsistenceWorld:
         self.commons_settings = {
             name: self._resource_settings(name) for name in ("berries", "wood")
         }
+        # Delayed regeneration: a day's regrowth waits in a queue and appears
+        # on the commons REGEN_LAG_DAYS later. Empty queues are rebuilt when
+        # the agents are initialized.
+        self._regen_queue: dict[str, deque[int]] = {
+            name: deque() for name in ("berries", "wood")
+        }
         self.min_commons_density = self._commons_min_density()
         self.storage_settings = self._storage_settings()
+        self.firewood_settings = self._firewood_settings()
         self.trade_settings = self._trade_settings()
         self.season_settings = self._season_settings()
 
@@ -325,6 +357,7 @@ class SubsistenceWorld:
         self.feature_registry = FeatureRegistry(self)
         self.feature_registry.register(PassiveLayer(self, "STORAGE"))
         self.feature_registry.register(PassiveLayer(self, "SPOILAGE"))
+        self.feature_registry.register(PassiveLayer(self, "FIREWOOD"))
         self.feature_registry.register(TradeLayer(self))
         self.feature_registry.register(GiftingLayer(self))
         self.feature_registry.register(TrustLayer(self))
@@ -366,6 +399,7 @@ class SubsistenceWorld:
         self.craft_log: list[dict[str, Any]] = []
         self.gift_log: list[dict[str, Any]] = []
         self.spoil_log: list[dict[str, Any]] = []
+        self.firewood_log: list[dict[str, Any]] = []
         self.death_log: list[dict[str, Any]] = []
         self.loan_log: list[dict[str, Any]] = []
         self.repayment_log: list[dict[str, Any]] = []
@@ -381,6 +415,8 @@ class SubsistenceWorld:
         self._last_blocked_wood = 0
         self._last_regenerated_berries = 0
         self._last_regenerated_wood = 0
+        self._last_scheduled_berries = 0
+        self._last_scheduled_wood = 0
         self._last_berries_spoiled = 0
         self._last_wood_decayed = 0
         self._last_crates_crafted = 0
@@ -392,6 +428,8 @@ class SubsistenceWorld:
         self._last_trade_crates = 0
         self._last_gifts = 0
         self._last_gift_berries = 0
+        self._last_firewood_burned = 0
+        self._last_raw_meals = 0
 
     @property
     def loans(self) -> list[Obligation]:
@@ -470,6 +508,7 @@ class SubsistenceWorld:
             max_crates_target = int(merged["MAX_CRATES_TARGET"])
             choice_noise = float(merged["CHOICE_NOISE"])
             exploration_rate = float(merged["EXPLORATION_RATE"])
+            craft_skill_exponent = float(merged["CRAFT_SKILL_EXPONENT"])
         except (TypeError, ValueError) as exc:
             raise ValueError(
                 "AGENTS health, food, and starting stock settings must be whole "
@@ -528,6 +567,8 @@ class SubsistenceWorld:
             raise ValueError("AGENTS.CHOICE_NOISE must not be negative")
         if not 0 <= exploration_rate <= 1:
             raise ValueError("AGENTS.EXPLORATION_RATE must be between 0 and 1")
+        if craft_skill_exponent <= 0:
+            raise ValueError("AGENTS.CRAFT_SKILL_EXPONENT must be positive")
         return {
             "skill_z_range": skill_z_range,
             "berry_intercept": berry_intercept,
@@ -556,6 +597,7 @@ class SubsistenceWorld:
             "max_crates_target": max_crates_target,
             "choice_noise": choice_noise,
             "exploration_rate": exploration_rate,
+            "craft_skill_exponent": craft_skill_exponent,
         }
 
     def _commons_scale(self) -> float:
@@ -578,10 +620,11 @@ class SubsistenceWorld:
             capacity = int(merged["CAPACITY"])
             regeneration = float(merged["REGENERATION"])
             efficiency = float(merged["EXTRACTION_EFFICIENCY"])
+            regen_lag_days = int(merged["REGEN_LAG_DAYS"])
         except (TypeError, ValueError) as exc:
             raise ValueError(
                 f"COMMONS.{name.upper()} settings must be numeric; stock values "
-                "must be whole numbers"
+                "and the regeneration lag must be whole numbers"
             ) from exc
         if initial < 0 or capacity < 0:
             raise ValueError(
@@ -599,12 +642,17 @@ class SubsistenceWorld:
             raise ValueError(
                 f"COMMONS.{name.upper()}.EXTRACTION_EFFICIENCY must be in (0, 1]"
             )
+        if regen_lag_days < 0:
+            raise ValueError(
+                f"COMMONS.{name.upper()}.REGEN_LAG_DAYS must not be negative"
+            )
         scale = self._commons_scale()
         return {
             "initial": int(round(initial * scale)),
             "capacity": int(round(capacity * scale)),
             "regeneration": regeneration * scale,
             "extraction_efficiency": efficiency,
+            "regen_lag_days": regen_lag_days,
         }
 
     def _commons_min_density(self) -> float:
@@ -717,6 +765,34 @@ class SubsistenceWorld:
             "stored_spoil_rate": stored_spoil,
         }
 
+    def _firewood_settings(self) -> dict[str, float]:
+        configured = self.config.get("FIREWOOD") or {}
+        merged = {**DEFAULT_FIREWOOD_SETTINGS, **configured}
+        try:
+            days_per_wood = int(merged["DAYS_PER_WOOD"])
+            raw_nutrition = int(merged["RAW_NUTRITION_PER_BERRY"])
+            cooked_nutrition = int(merged["COOKED_NUTRITION_PER_BERRY"])
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                "FIREWOOD settings must be whole numbers of days and nutrition"
+            ) from exc
+        if days_per_wood < 1:
+            raise ValueError("FIREWOOD.DAYS_PER_WOOD must be at least 1")
+        if raw_nutrition < 1:
+            raise ValueError(
+                "FIREWOOD.RAW_NUTRITION_PER_BERRY must be at least 1"
+            )
+        if cooked_nutrition < raw_nutrition:
+            raise ValueError(
+                "FIREWOOD.COOKED_NUTRITION_PER_BERRY must be at least "
+                "RAW_NUTRITION_PER_BERRY"
+            )
+        return {
+            "days_per_wood": days_per_wood,
+            "raw_nutrition_per_berry": raw_nutrition,
+            "cooked_nutrition_per_berry": cooked_nutrition,
+        }
+
     def _trade_settings(self) -> dict[str, float]:
         configured = self.config.get("TRADE") or {}
         merged = {**DEFAULT_TRADE_SETTINGS, **configured}
@@ -809,6 +885,11 @@ class SubsistenceWorld:
                         else []
                     ),
                     specialisation_z=z,
+                    fire_days_remaining=(
+                        int(self.firewood_settings["days_per_wood"])
+                        if self.features["FIREWOOD"]
+                        else 0
+                    ),
                 )
             )
         self._agent_index = {agent.id: agent for agent in self.agents}
@@ -855,6 +936,7 @@ class SubsistenceWorld:
         self.craft_log = []
         self.gift_log = []
         self.spoil_log = []
+        self.firewood_log = []
         self.death_log = []
         self.loan_log = []
         self.repayment_log = []
@@ -869,6 +951,13 @@ class SubsistenceWorld:
         self.initial_commons_wood = wood["initial"]
         self.commons_berries = berries["initial"]
         self.commons_wood = wood["initial"]
+        # Start with empty delay queues: the first REGEN_LAG_DAYS days of a
+        # fresh run therefore have no new growth, exactly as a patch would
+        # after a dormant season.
+        self._regen_queue = {
+            name: deque([0] * int(self.commons_settings[name]["regen_lag_days"]))
+            for name in ("berries", "wood")
+        }
         self._current_berries_density = self._commons_density("berries")
         self._current_wood_density = self._commons_density("wood")
         self._reset_iteration_state()
@@ -978,6 +1067,8 @@ class SubsistenceWorld:
         self._last_blocked_wood = 0
         self._last_regenerated_berries = 0
         self._last_regenerated_wood = 0
+        self._last_scheduled_berries = 0
+        self._last_scheduled_wood = 0
         self._last_berries_spoiled = 0
         self._last_wood_decayed = 0
         self._last_crates_crafted = 0
@@ -989,6 +1080,8 @@ class SubsistenceWorld:
         self._last_trade_crates = 0
         self._last_gifts = 0
         self._last_gift_berries = 0
+        self._last_firewood_burned = 0
+        self._last_raw_meals = 0
         self._market_participants = 0
         self._market_traders = 0
         self._failed_trades = 0
@@ -1019,6 +1112,7 @@ class SubsistenceWorld:
         self._eat_all()
         self._decay_and_spoil()
         self.feature_registry.run("end_of_tick")
+        self._schedule_regeneration()
 
         metrics = self._metrics(iteration)
         self.metrics_history.append(metrics)
@@ -1053,31 +1147,76 @@ class SubsistenceWorld:
             return lower + 1
         return lower
 
+    def _scheduled_growth(self, name: str, stock: int) -> int:
+        """Regrowth a day would schedule for the commons, given its gap.
+
+        The amount is the configured regeneration scaled by the season and any
+        active shock, capped by the part of the gap that is not already in
+        transit in the delay queue, and rounded to whole units.
+        """
+
+        settings = self.commons_settings[name]
+        if name == "berries":
+            factor = self._berry_regen_factor
+            season_factor = float(self._season["berry_regen"])
+        else:
+            factor = self._wood_regen_factor
+            season_factor = float(self._season["wood_regen"])
+        scheduled = self._stochastic_round(
+            settings["regeneration"] * float(factor) * season_factor
+        )
+        pending = sum(self._regen_queue.get(name, ()))
+        uncovered_gap = max(0, settings["capacity"] - stock - pending)
+        return min(scheduled, uncovered_gap)
+
     def _regenerate_commons(self) -> None:
         season = self.season_for(self._current_iteration)
         self._season = season
-        season_factors = {
-            "berries": float(season["berry_regen"]),
-            "wood": float(season["wood_regen"]),
-        }
         for name in ("berries", "wood"):
             settings = self.commons_settings[name]
             attribute = f"commons_{name}"
             current = getattr(self, attribute)
-            factor = (
-                self._berry_regen_factor
-                if name == "berries"
-                else self._wood_regen_factor
-            )
-            amount = self._stochastic_round(
-                settings["regeneration"] * float(factor) * season_factors[name]
-            )
+            lag = int(settings["regen_lag_days"])
+            if lag > 0:
+                # Growth scheduled on an earlier day arrives now. The queue is
+                # pre-filled with zeros at initialization, so a fresh run also
+                # waits out the lag before its first new growth.
+                queue = self._regen_queue[name]
+                amount = queue.popleft() if queue else 0
+            else:
+                amount = self._scheduled_growth(name, current)
             amount = min(amount, max(0, settings["capacity"] - current))
             setattr(self, attribute, current + amount)
             if name == "berries":
                 self._last_regenerated_berries = amount
+                if lag <= 0:
+                    self._last_scheduled_berries = amount
             else:
                 self._last_regenerated_wood = amount
+                if lag <= 0:
+                    self._last_scheduled_wood = amount
+
+    def _schedule_regeneration(self) -> None:
+        """Queue today's regrowth for the delayed commons.
+
+        Scheduling happens at the close of the day, so a gap left by today's
+        harvest is replaced REGEN_LAG_DAYS days later rather than being lost.
+        Resources with a zero lag were already regenerated at the start of the
+        day and are skipped.
+        """
+
+        for name in ("berries", "wood"):
+            settings = self.commons_settings[name]
+            lag = int(settings["regen_lag_days"])
+            if lag <= 0:
+                continue
+            stock = getattr(self, f"commons_{name}")
+            scheduled = self._scheduled_growth(name, stock)
+            self._regen_queue[name].append(scheduled)
+            if name == "berries":
+                self._last_scheduled_berries = scheduled
+            else:
+                self._last_scheduled_wood = scheduled
 
     def _reserve_days(self, agent: Agent) -> float:
         """This villager's preferred food-reserve length in days."""
@@ -1100,13 +1239,21 @@ class SubsistenceWorld:
         )
         return int(math.ceil(reserve / berries_per_crate))
 
-    def _target_wood(self, agent: Agent) -> int:
-        if not self.features["STORAGE"] or not self.features["SPOILAGE"]:
+    def _firewood_reserve(self) -> int:
+        """Whole wood blocks kept back so the hearth does not go out."""
+
+        if not self.features["FIREWOOD"]:
             return 0
+        return 1
+
+    def _target_wood(self, agent: Agent) -> int:
+        firewood = self._firewood_reserve()
+        if not self.features["STORAGE"] or not self.features["SPOILAGE"]:
+            return firewood
         settings = self.storage_settings
         wood_per_crate = settings["wood_per_container"]
         if wood_per_crate <= 0:
-            return 0
+            return firewood
         missing = max(0, self._target_crates(agent) - agent.crate_count)
         # Once a villager owns a crate, keep one crate's worth of raw wood as
         # a replacement reserve. Raw wood is durable and does not wear out.
@@ -1115,7 +1262,7 @@ class SubsistenceWorld:
             if agent.crate_count > 0
             else 0
         )
-        material = (missing + spare) * wood_per_crate
+        material = (missing + spare) * wood_per_crate + firewood
         return max(
             0, min(self.agent_settings["max_wood_target"], material)
         )
@@ -1123,8 +1270,9 @@ class SubsistenceWorld:
     def _craft_minutes(self, agent: Agent) -> float:
         if agent.wood_skill <= 0:
             return float("inf")
-        return (
-            self.storage_settings["base_craft_minutes"] / agent.wood_skill
+        exponent = float(self.agent_settings["craft_skill_exponent"])
+        return self.storage_settings["base_craft_minutes"] / (
+            agent.wood_skill**exponent
         )
 
     def _complete_crafts(self, agent: Agent) -> None:
@@ -1255,9 +1403,12 @@ class SubsistenceWorld:
             if agent.wood_time_cost > 0 and math.isfinite(wood_minutes)
             else 0.0
         )
-        wood_has_value = self.features["STORAGE"] and self.features["SPOILAGE"]
+        wood_has_value = (
+            self.features["FIREWOOD"]
+            or (self.features["STORAGE"] and self.features["SPOILAGE"])
+        )
         if not wood_has_value:
-            # Wood is only fuel for storage here; do not spend berry time on it.
+            # Wood has no use here; do not spend berry time on it.
             wood_value_per_minute = 0.0
 
         def sample_value(value: float) -> float:
@@ -1811,12 +1962,16 @@ class SubsistenceWorld:
             # sells down to zero. A wood specialist sells at most one block a
             # day while it has food, but may sell two when it is starving.
             if agent.wood_skill > agent.berry_skill:
-                reserve = 0
+                # A hungry chopper may sell its last block for food. That keeps
+                # wood tradeable even when the hearth is cold; the raw-meal
+                # penalty is the cost of that choice.
+                reserve = 0 if hungry else self._firewood_reserve()
             else:
                 reserve = (
                     0
                     if hungry
                     else min(agent.wood, wood_per_crate)
+                    + self._firewood_reserve()
                 )
             surplus = max(0, agent.wood - reserve)
             if agent.wood_skill > agent.berry_skill:
@@ -2182,25 +2337,73 @@ class SubsistenceWorld:
     # ------------------------------------------------------------------
     # Consumption and spoilage
     # ------------------------------------------------------------------
+    def _burn_firewood(self, agent: Agent) -> bool:
+        """Keep the hearth alive, if this villager can.
+
+        A fire lasts ``FIREWOOD.DAYS_PER_WOOD`` days per wood block. When the
+        fire has gone out, one whole block is burned to relight it. If there
+        is no wood, the meal is eaten raw and the caller applies the reduced
+        nutrition.
+        """
+
+        if not self.features["FIREWOOD"]:
+            return True
+        if agent.fire_days_remaining > 0:
+            return True
+        if agent.wood >= 1:
+            burned = self.ledger.consume(agent, "wood", 1)
+            if burned:
+                agent.fire_days_remaining = int(
+                    self.firewood_settings["days_per_wood"]
+                )
+                self._last_firewood_burned += burned
+                self.firewood_log.append(
+                    {
+                        "iteration": self._current_iteration,
+                        "agent": agent.id,
+                        "wood": burned,
+                    }
+                )
+                return True
+        self._last_raw_meals += 1
+        return False
+
     def _eat_all(self) -> None:
         settings = self.agent_settings
         food = settings["food_per_iteration"]
+        raw_nutrition = int(
+            self.firewood_settings["raw_nutrition_per_berry"]
+        )
+        cooked_nutrition = int(
+            self.firewood_settings["cooked_nutrition_per_berry"]
+        )
         for agent in self.agents:
             if not agent.is_alive:
                 continue
-            meal = min(agent.berries, food)
+            cooked = self._burn_firewood(agent)
+            per_berry = (
+                cooked_nutrition
+                if cooked and self.features["FIREWOOD"]
+                else raw_nutrition
+            )
+            berries_needed = int(math.ceil(food / max(1, per_berry)))
+            meal = min(agent.berries, berries_needed)
             self.ledger.consume(agent, "berries", meal)
             agent.meals_eaten = meal
-            agent.unmet_food = max(0, food - meal)
-            if meal >= food:
+            nutrition = min(food, meal * per_berry)
+            agent.unmet_food = max(0, food - nutrition)
+            if agent.unmet_food == 0:
                 agent.health = min(
                     settings["max_health"],
                     agent.health + settings["heal_per_meal"],
                 )
             else:
                 # A short or missed day costs one day of health, so a full
-                # buffer always lasts MAX_HEALTH days without food.
+                # buffer always lasts MAX_HEALTH days without food. A raw
+                # meal can be short even on a full belly.
                 agent.health -= settings["starvation_rate"]
+            if self.features["FIREWOOD"] and agent.fire_days_remaining > 0:
+                agent.fire_days_remaining -= 1
             if agent.health <= 0:
                 agent.health = 0
                 self._mark_dead(agent, "hunger")
@@ -2423,8 +2626,15 @@ class SubsistenceWorld:
             "unmet_food": int(sum(agent.unmet_food for agent in self.agents)),
             "berries_spoiled": self._last_berries_spoiled,
             "wood_decayed": self._last_wood_decayed,
+            "firewood_burned": self._last_firewood_burned,
+            "raw_meals": self._last_raw_meals,
             "commons_regenerated_berries": self._last_regenerated_berries,
             "commons_regenerated_wood": self._last_regenerated_wood,
+            "commons_scheduled_berries": self._last_scheduled_berries,
+            "commons_scheduled_wood": self._last_scheduled_wood,
+            "commons_pending_berries": int(
+                sum(self._regen_queue.get("berries", ()))
+            ),
             "commons_waste_berries": self._last_waste_berries,
             "commons_waste_wood": self._last_waste_wood,
             "storage_capacity": storage_capacity,
@@ -2485,6 +2695,7 @@ class SubsistenceWorld:
             "max_health",
             "berries",
             "wood",
+            "fire_days_remaining",
             "storage_capacity",
             "berry_skill",
             "wood_skill",
@@ -2544,6 +2755,7 @@ class SubsistenceWorld:
             "max_health",
             "berries",
             "wood",
+            "fire_days_remaining",
             "storage_capacity",
             "berry_skill",
             "wood_skill",

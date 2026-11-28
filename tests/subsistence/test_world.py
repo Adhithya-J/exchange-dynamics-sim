@@ -161,10 +161,10 @@ def test_labour_allocation_follows_comparative_advantage():
     wood_specialist = world.agents[1]
     berry_specialist.berry_skill = 4.0
     berry_specialist.wood_skill = 0.5
-    berry_specialist.berries = 4
+    berry_specialist.berries = 1
     wood_specialist.berry_skill = 0.8
     wood_specialist.wood_skill = 2.5
-    wood_specialist.berries = 4
+    wood_specialist.berries = 1
     # The wood specialist needs something to sell before it can specialise.
     wood_specialist.wood = 1
 
@@ -235,7 +235,7 @@ def test_default_skill_and_health_parameters():
     assert world.min_commons_density == pytest.approx(0.10)
     assert settings["max_health"] == 4
     assert settings["starting_health"] == 4
-    assert settings["food_per_iteration"] == 6
+    assert settings["food_per_iteration"] == 2
     assert settings["skill_z_range"] == pytest.approx(2.0)
     assert settings["berry_intercept"] == pytest.approx(0.85)
     assert settings["berry_slope"] == pytest.approx(0.35)
@@ -368,17 +368,17 @@ def test_berry_cap_bounds_new_pickup_not_total_holding():
     agent.wood = 0
     agent.berries = 8
 
-    # The reserve is two days of food, capped by the starter crate's ten
-    # berries. With eight berries the larder is already above the refill
-    # threshold, so the villager leaves it alone and chops instead.
-    assert world._target_berries(agent) == 10
-    assert world._berry_refill_threshold(agent) == 6
+    # The reserve is two days of two-unit rations, four berries. With eight
+    # berries the larder is already above the refill threshold, so the
+    # villager leaves it alone and chops instead.
+    assert world._target_berries(agent) == 4
+    assert world._berry_refill_threshold(agent) == 2
     assert world._rational_berry_target(agent) == 8
 
     # After the reserve runs down, it refills in one batch to the reserve plus
     # today's meal.
-    agent.berries = 4
-    assert world._rational_berry_target(agent) == 16
+    agent.berries = 1
+    assert world._rational_berry_target(agent) == 6
 
     agent.berries = 20
     assert world._rational_berry_target(agent) == 20
@@ -389,15 +389,16 @@ def test_wood_reserve_target_keeps_a_spare_crate_of_material():
     world.initialize_agents()
     agent = world.agents[0]
 
-    # One crate owned, one missing, plus one spare crate of raw wood.
+    # A four-berry reserve needs one crate; keeping one spare crate's worth of
+    # material is eight blocks, plus one block for the hearth.
     agent.crates = [1.0]
-    assert world._target_wood(agent) == 16
+    assert world._target_wood(agent) == 9
 
     agent.crates = [1.0, 1.0]
-    assert world._target_wood(agent) == 8
+    assert world._target_wood(agent) == 9
 
     agent.crates = []
-    assert world._target_wood(agent) == 16
+    assert world._target_wood(agent) == 9
 
 
 def test_choice_sampling_can_swap_the_preferred_activity():
@@ -472,15 +473,16 @@ def test_crate_crafting_consumes_wood_and_carries_progress():
     world.initialize_agents()
     agent = world.agents[0]
     agent.berry_skill = 0.1
-    agent.wood_skill = 0.5
+    agent.wood_skill = 1.0
     agent.wood = 8
+    agent.crates = []
     agent.price_belief = 10
     world._current_berries_density = 1.0
     world._current_wood_density = 1.0
 
     world._allocate_labour(agent)
 
-    # A 200-minute crate takes two full days for this villager.
+    # A 140-minute crate takes two days for this villager.
     assert agent.planned_crates == 0
     assert agent.craft_progress == pytest.approx(100.0)
 
@@ -488,9 +490,25 @@ def test_crate_crafting_consumes_wood_and_carries_progress():
     world._allocate_labour(agent)
 
     assert agent.planned_crates == 1
+    # The crate is finished and the rest of the day is not spent starting
+    # another one, because the villager only needed the one.
     assert agent.craft_progress == pytest.approx(0.0)
     assert agent.wood == 0
-    assert agent.crate_count == 2
+    assert agent.crate_count == 1
+
+
+def test_crafting_is_much_slower_for_berry_specialists():
+    world = SubsistenceWorld(make_config(SIMULATION={"AGENTS": 2}))
+    berry_specialist, wood_specialist = world.initialize_agents()
+    berry_specialist.wood_skill = 0.45
+    wood_specialist.wood_skill = 1.45
+
+    berry_minutes = world._craft_minutes(berry_specialist)
+    wood_minutes = world._craft_minutes(wood_specialist)
+
+    assert berry_minutes == pytest.approx(140.0 / 0.45**2)
+    assert wood_minutes == pytest.approx(140.0 / 1.45**2)
+    assert berry_minutes > 6 * wood_minutes
 
 
 def test_crate_barter_moves_a_finished_crate():
@@ -665,7 +683,14 @@ def test_unknown_feature_flags_are_rejected():
 
 def test_wood_is_not_a_specialisation_without_storage():
     world = SubsistenceWorld(
-        make_config(FEATURES={"STORAGE": False, "SPOILAGE": True, "TRADE": True})
+        make_config(
+            FEATURES={
+                "STORAGE": False,
+                "SPOILAGE": True,
+                "FIREWOOD": False,
+                "TRADE": True,
+            }
+        )
     )
     world.initialize_agents()
     agent = world.agents[0]
@@ -682,7 +707,14 @@ def test_wood_is_not_a_specialisation_without_storage():
 
 def test_wood_is_not_a_specialisation_without_spoilage():
     world = SubsistenceWorld(
-        make_config(FEATURES={"STORAGE": True, "SPOILAGE": False, "TRADE": True})
+        make_config(
+            FEATURES={
+                "STORAGE": True,
+                "SPOILAGE": False,
+                "FIREWOOD": False,
+                "TRADE": True,
+            }
+        )
     )
     world.initialize_agents()
     agent = world.agents[0]

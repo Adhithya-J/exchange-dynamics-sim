@@ -2,9 +2,11 @@
 
 A goods-only world with no money. Villagers start with ten berries and one crate,
 spend a finite working day gathering whole berries and raw wood from a shared
-commons, craft finished crates, eat, store food, and barter. Health is a short
-four-day buffer. Eight raw wood plus a day of skilled carpentry make a crate
-that stores ten berries; raw wood itself is only material, not storage.
+commons, craft finished crates, keep a cooking fire, eat, store food, and
+barter. Health is a short four-day buffer. Two raw berries or one cooked berry
+make a day's meal. Eight raw wood plus about a day of wood-specialist carpentry
+make a crate that stores ten berries; a berry picker takes most of a week to
+build one alone. Raw wood is material, storage, and fuel.
 Crates are perishable and wear faster when full. Gathering and chopping slow
 down as the commons thins. Each villager carries a fractional price belief, and
 bilateral bargaining plus market gossip discovers prices with a one-tick lag.
@@ -23,11 +25,23 @@ Little villagers walk out to the berry bushes and forest, visiting several spars
 sites when the commons is depleted.
 
 Seasons turn every 45 iterations by default: berries regrow fastest in summer
-and not at all in winter, while wood keeps regrowing all year. The commons is
-the village granary, so a village that strips the bushes in summer goes hungry
-in winter. Commons stocks and regeneration also scale with the number of agents
-relative to a 10-agent baseline, so 50- and 100-agent runs keep a comparable
-per-villager ecology.
+and not at all in winter, while wood keeps regrowing all year. Berry regrowth
+also lags: a day's pick is replaced only after three days, so the first three
+days of winter still receive autumn growth and the first three days of spring
+stay bare while winter's zero growth arrives. The commons is a seasonal crop,
+not a permanent granary, so a village that strips the bushes in autumn goes
+hungry in late winter and early spring. Commons stocks and regeneration also
+scale with the number of agents relative to a 10-agent baseline, so 50- and
+100-agent runs keep a comparable per-villager ecology. Building a crate is
+wood-specialist work: the craft-time penalty is squared, so a berry picker
+needs about a week while a chopper needs about a day.
+
+A `FIREWOOD` rule makes cooking a recurring wood need: one block keeps a hearth
+burning for a week, and a villager with no fire eats raw berries for half
+nutrition (two berries instead of one). Wood remains fully tradeable,
+including selling the last block when hungry. Ten villagers need about 1.4
+blocks a day and fifty about seven, a steady flow beside the one-time demand
+for crate material.
 
 A 50-villager, 5,000-iteration run is recorded in
 [`../../docs/EMERGENT_FINDINGS.md`](../../docs/EMERGENT_FINDINGS.md), with a
@@ -68,6 +82,7 @@ FEATURES:
   CREDIT: false
   STORAGE: true
   SPOILAGE: true
+  FIREWOOD: true
   TRUST: false
   RECIPROCITY: false
   SHOCKS: false

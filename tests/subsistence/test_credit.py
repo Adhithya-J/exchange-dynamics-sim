@@ -10,6 +10,9 @@ from worlds.subsistence.world import CONFIG, SubsistenceWorld
 def credit_config(mode: str = "reciprocal", **overrides) -> dict:
     config = deepcopy(CONFIG)
     config["SIMULATION"].update({"AGENTS": 2, "RANDOM_SEED": 3})
+    # These scenarios are about loan terms, not the nutrition economy; keep
+    # the older six-berry ration so the expected principals are unchanged.
+    config["AGENTS"]["FOOD_PER_ITERATION"] = 6
     config["FEATURES"]["CREDIT"] = True
     config["CREDIT"]["MODE"] = mode
     for section, values in overrides.items():

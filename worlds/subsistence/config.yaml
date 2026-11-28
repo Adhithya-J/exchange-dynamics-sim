@@ -22,6 +22,10 @@ FEATURES:
   STORAGE: true
   # Berries held outside storage spoil at the end of the iteration.
   SPOILAGE: true
+  # Every villager needs a cooking fire. A wood block keeps it burning for a
+  # week; without one, raw berries give less nutrition. This creates a steady
+  # wood market beside the lumpy demand for crates.
+  FIREWOOD: true
   # Public credit reputation. Auto-enabled by CREDIT and RECIPROCITY.
   TRUST: false
   # Soft, zero-interest gift obligations. Auto-enables GIFTING and TRUST.
@@ -57,8 +61,10 @@ AGENTS:
   # missed days, so early ration shortfalls create real scarcity.
   MAX_HEALTH: 4
   STARTING_HEALTH: 4
-  # Berries needed for a full day's food.
-  FOOD_PER_ITERATION: 6
+  # Nutrition needed for a full day's food. Raw berries give one unit each,
+  # so two berries make a raw meal; a cooking fire doubles the value, so one
+  # berry makes a cooked meal.
+  FOOD_PER_ITERATION: 2
   HEAL_PER_MEAL: 1
   STARVATION_RATE: 1
   STARTING_BERRIES: 10
@@ -67,8 +73,8 @@ AGENTS:
   # while they work toward their first crafted crate.
   STARTING_CRATES: 1
   # How many days of food an agent tries to keep after eating, subject to
-  # storage capacity. Two days is a small reserve: two crates hold it without
-  # being filled to the brim.
+  # storage capacity. Two days is a small reserve: one crate holds it with
+  # room to spare.
   RESERVE_DAYS: 2
   # Refill storage only after the reserve falls below this fraction of the
   # target. Between refills the villager spends whole days on wood or carpentry
@@ -95,11 +101,17 @@ AGENTS:
   # Chance per day of an epsilon-greedy experiment: swap the preferred
   # berry/wood activity or defer a non-urgent craft.
   EXPLORATION_RATE: 0.08
+  # Carpentry speed falls with this power of wood_skill:
+  #   craft_minutes = BASE_CRAFT_MINUTES / wood_skill ** CRAFT_SKILL_EXPONENT
+  # At 2.0 a berry specialist with wood skill 0.45 takes many days to build a
+  # crate on its own, while a wood specialist builds one in about a day.
+  CRAFT_SKILL_EXPONENT: 2.0
 
 # Shared natural stocks. Stocks and harvests are whole units. Berry bushes
-# regrow steadily; wood regrows much more slowly. Gathering time scales with
-# the current density of each stock: sparse commons cost more travel/search
-# minutes per unit.
+# replace a day's pick only after REGEN_LAG_DAYS, so a busy picking day leaves
+# the bushes thin for the next few days; wood regrows immediately but much
+# more slowly. Gathering time scales with the current density of each stock:
+# sparse commons cost more travel/search minutes per unit.
 COMMONS:
   # Floor on density so effective costs never divide by zero. At the floor,
   # search costs ten times the full-commons base cost.
@@ -112,21 +124,38 @@ COMMONS:
   SCALE_WITH_AGENTS: true
   REFERENCE_AGENTS: 10
   BERRIES:
-    INITIAL: 2000
-    CAPACITY: 3000
-    REGENERATION: 120.0
+    # A lower ceiling and a slower, delayed flow than the old 2000/3000/120
+    # arrangement. The 3-day lag is what makes it feel scarce: a day's pick is
+    # replaced only three days later, and winter's zero growth arrives for the
+    # first three days of spring, so no new berries appear through that gap.
+    #
+    # REGENERATION is the most a day can put back, not a fixed daily flow. If
+    # the gap left today is 10% of capacity and REGENERATION covers it, that
+    # 10% returns three days later. Because the gap is what gets replaced, the
+    # normal flow is one-for-one with harvesting; the cap only matters after a
+    # large drawdown.
+    INITIAL: 2600
+    CAPACITY: 2600
+    REGENERATION: 260.0
     EXTRACTION_EFFICIENCY: 1.0
+    # Whole days between a gap appearing on the bushes and its replacement.
+    # Set to 0 for the old immediate regeneration.
+    REGEN_LAG_DAYS: 3
   WOOD:
     INITIAL: 80
     CAPACITY: 120
     REGENERATION: 1.0
     EXTRACTION_EFFICIENCY: 1.0
+    # Wood is not the seasonal crop; it keeps regenerating immediately.
+    REGEN_LAG_DAYS: 0
 
 # Seasons change how fast the commons recovers. A full year runs through the
 # cycle below. Wood regrows in every season; berries do not recover at all in
-# winter, so a village that eats the commons down to nothing in summer goes
-# hungry in winter. Saving berries, or leaving stock standing, is the only way
-# through.
+# winter. Because berry growth is delayed three days, the first three winter
+# days still receive autumn growth and the first three spring days receive
+# winter's zero growth. A village that strips the bushes in autumn therefore
+# enters a long lean season; saving berries, or leaving stock standing, is the
+# only way through.
 SEASONS:
   ENABLED: true
   # Iterations per season. A full year is LENGTH * len(CYCLE).
@@ -145,14 +174,30 @@ SEASONS:
       BERRY_REGEN: 0.00
       WOOD_REGEN: 1.00
 
+# A cooking fire makes berries fully digestible. One whole wood block keeps a
+# hearth burning for DAYS_PER_WOOD days; a villager with no fire eats raw
+# berries at RAW_NUTRITION_PER_BERRY instead of COOKED_NUTRITION_PER_BERRY.
+#
+# Firewood makes wood a recurring need and wood stays fully tradeable: a hungry
+# villager may still sell its last block for food. A week per block spreads the
+# demand thinly enough that the forest and the choppers can keep up.
+FIREWOOD:
+  DAYS_PER_WOOD: 7
+  # Whole nutrition units per berry. The daily requirement is two units, so
+  # raw berries need two berries for a meal while a fire lets one berry do.
+  RAW_NUTRITION_PER_BERRY: 1
+  COOKED_NUTRITION_PER_BERRY: 2
+
 STORAGE:
   # Eight raw wood blocks are crafted into one crate, and one crate stores ten
-  # berries. Raw wood itself is only material, not storage.
+  # berries. Raw wood is also the household fuel, so crates compete with the
+  # hearth for the same wood.
   WOOD_PER_CONTAINER: 8
   BERRIES_PER_CONTAINER: 10
-  # A crate takes this many minutes at wood_skill 1. A skilled woodworker
-  # builds one in about a day; a weak one takes two or three days.
-  BASE_CRAFT_MINUTES: 100.0
+  # A crate takes this many minutes at wood_skill 1 before the skill exponent
+  # is applied. A skilled woodworker builds one in about a day; a berry
+  # specialist with low wood skill takes the better part of a week.
+  BASE_CRAFT_MINUTES: 140.0
   # Durability lost by each crate every iteration. A crate starts at 1.0.
   CRATE_WEAR_RATE: 0.01
   # Additional wear multiplier at full storage utilization. Busy crates wear
