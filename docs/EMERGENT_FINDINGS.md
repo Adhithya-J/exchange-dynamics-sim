@@ -1,5 +1,12 @@
 # What emerged in one subsistence year
 
+> **Historical run.** This artifact predates the three-day berry-replenishment
+> lag, the squared carpentry penalty, the two-unit nutrition requirement, and
+> firewood. Re-running the command below with the current `config.yaml`
+> produces a different, more seasonal berry commons, fewer self-built crates,
+> and no early die-off; the video and numbers here are kept as a record of the
+> earlier rule set.
+
 [![The village in spring](subsistence-year-poster.png)](subsistence-year.webm)
 
 **Watch:** [`subsistence-year.webm`](subsistence-year.webm) — 60 seconds, spring →

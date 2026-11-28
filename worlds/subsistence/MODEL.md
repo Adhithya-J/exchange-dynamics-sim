@@ -42,9 +42,9 @@ Optional behaviour lives in `worlds/subsistence/features/`:
 | `CreditLayer` | `CREDIT` | `TRUST` | Reciprocal or risk-priced loans of wood, berries, or crates. |
 | `ShockLayer` | `SHOCKS` | — | Temporary commons-regeneration droughts. |
 
-`STORAGE` and `SPOILAGE` are passive core layers: their rules are part of the
-resource engine, but they still register as flags so dependencies and metrics
-are uniform. Dependencies are resolved transitively at startup, so enabling
+`STORAGE`, `SPOILAGE`, and `FIREWOOD` are passive core layers: their rules are
+part of the resource engine, but they still register as flags so dependencies
+and metrics are uniform. Dependencies are resolved transitively at startup, so enabling
 `RECIPROCITY` also enables `GIFTING` and `TRUST`, and enabling `CREDIT` also
 enables `TRUST`. Unknown flags are rejected rather than silently ignored.
 
@@ -73,8 +73,9 @@ Each agent has:
 - `reserve_days_preference` — this villager's stable taste for a food reserve;
 - `trust`, `defaults`, `repayments`, `loans_taken`, and `loans_given` —
   credit reputation and history;
-- `wood_progress` — fractional chopping work carried toward the next block;
-- `craft_progress` — minutes invested in the next crate;
+- `wood_progress` - fractional chopping work carried toward the next block;
+- `craft_progress` - minutes invested in the next crate;
+- `fire_days_remaining` - days the current cooking fire will still burn;
 - `storage_wood_per_container` and `storage_berries_per_container`;
 - per-iteration observations: `labor_berries`, `labor_wood`, `labor_craft`,
   `planned_berries`, `planned_wood`, `planned_crates`, `crafted_crates`,
@@ -211,18 +212,39 @@ spoilage is off.
 ## Shared commons
 
 The world has two independent commons, `BERRIES` and `WOOD`. Each has whole
-`INITIAL` and `CAPACITY` values, a fractional `REGENERATION` rate, and an
-`EXTRACTION_EFFICIENCY` in `(0, 1]`.
+`INITIAL` and `CAPACITY` values, a fractional `REGENERATION` ceiling, a whole
+`REGEN_LAG_DAYS`, and an `EXTRACTION_EFFICIENCY` in `(0, 1]`.
 
-Each iteration the stock grows by a whole number close to the regeneration
-rate. A fractional rate such as `0.25` means a one-block chance of regrowth:
+Regrowth replaces the gap in the stock rather than adding a fixed daily flow.
+At the **close** of each day the world schedules:
 
 ```text
-whole = floor(REGENERATION)
-fraction = REGENERATION - whole
-regenerated = whole + (1 with probability fraction)
-regenerated = min(regenerated, CAPACITY - stock)
+scheduled = stochastic_round(REGENERATION * shock_factor * season_factor)
+scheduled = min(scheduled, CAPACITY - stock - pending)
 ```
+
+and queues it for `REGEN_LAG_DAYS` days. `pending` is the amount already in the
+delay queue, so the same missing berries are not scheduled twice: a one-off
+100-berry pick creates one 100-berry replacement, not three. On the morning it
+matures, the scheduled amount is added to the stock, clipped by remaining
+capacity. A fractional rate still becomes a whole number by stochastic
+rounding, so the expected regrowth matches the formula. With
+`REGEN_LAG_DAYS: 0` the queue is empty and the growth is applied at the start
+of the same day, which is the old behaviour and is still used for wood.
+
+Because the queue replaces the gap, ordinary harvesting is replaced **one for
+one**. If villagers pluck 10% of capacity on each of three days and the
+regeneration ceiling covers 10%, the commons is at 70% at the close of day 3.
+On day 4 the day-1 replacement arrives and the day's pick removes it again, so
+the stock is still 70%. `REGENERATION` is only a ceiling: it matters when a
+large drawdown would otherwise be replaced faster than the cap allows.
+
+Berries use a three-day lag. The first three days of a fresh run have no new
+growth because the queue starts empty. The first three days of winter still
+receive the last three autumn schedules; after that winter schedules zero, so
+no new berries appear. The first three days of spring deliver those zero
+winter schedules, and spring growth starts arriving on the fourth day. Wood
+keeps `REGEN_LAG_DAYS: 0`, so its small regeneration is unchanged.
 
 An agent requests a whole number of units, obtained by stochastic rounding of
 its planned yield. The usable amount is limited by the stock and efficiency:
@@ -245,13 +267,17 @@ forest cannot supply the planned whole blocks, the shortfall is recorded as
 blocks are wasted, like standing at an empty copse. This keeps the daily plan
 auditable against the gathered total.
 
-Berries regrow quickly and are abundant. Wood regrows much more slowly and is
-the scarce, valuable resource. Density is measured against the initial stock
-and capped at 1, so a stock above its initial level is still treated as full;
-the `MIN_DENSITY` floor of `0.10` prevents division by zero when a stock is
-exhausted. Each iteration records `berries_commons_pct` and
-`wood_commons_pct` for the harvesting phase, and the viewer uses those values
-for both the frontier and the multi-site search animation.
+Berries are a seasonal crop, not a permanent granary: a day's pick returns
+only after three days, and winter schedules no growth at all. Wood regrows
+much more slowly but immediately, and is the scarce, valuable material. Density
+is measured against the initial stock and capped at 1, so a stock above its
+initial level is still treated as full; the `MIN_DENSITY` floor of `0.10`
+prevents division by zero when a stock is exhausted. Each iteration records
+`berries_commons_pct` and `wood_commons_pct` for the harvesting phase, plus
+`commons_regenerated_berries` (what actually arrived), `commons_scheduled_berries`
+(what was queued at the close) and `commons_pending_berries` (the queue total).
+The viewer uses the ratios for both the frontier and the multi-site search
+animation.
 
 ### Village size
 
@@ -265,19 +291,23 @@ use the raw `COMMONS` values at every village size.
 ### Seasons
 
 `SEASONS` splits time into a repeating cycle (spring, summer, autumn, winter by
-default), `LENGTH` iterations each. Each season multiplies regeneration:
+default), `LENGTH` iterations each. Each season multiplies the scheduled
+regrowth:
 
 ```text
-regenerated = stochastic_round(REGENERATION * shock_factor * season_factor)
+scheduled = stochastic_round(REGENERATION * shock_factor * season_factor)
 ```
 
 The default berry factors are `1.00`, `1.40`, `0.80`, and `0.00`; wood stays at
 `1.00` all year. Winter therefore stops berry regrowth entirely while wood keeps
-coming in. The commons is the village granary: a summer that strips the bushes
-leaves nothing to draw on when the berries stop, so saving berries (or leaving
-stock standing) is the only way through the winter. Season state is recorded per
-iteration as `season` (cycle index), `season_name`, `berry_regen_factor`, and
-`wood_regen_factor`, and the viewer tints the scene and labels the season.
+coming in. With the three-day berry lag, the first three winter days still
+receive autumn schedules, then nothing; the first three spring days receive
+winter's zero schedules, then spring growth begins. A village that strips the
+bushes in autumn has little standing stock to eat in winter, and because the
+spring crop is also delayed, the lean season runs into early spring. Season
+state is recorded per iteration as `season` (cycle index), `season_name`,
+`berry_regen_factor`, and `wood_regen_factor`, and the viewer tints the scene
+and labels the season.
 
 ## Health and eating
 
@@ -285,12 +315,15 @@ Every living agent needs a full daily ration of `FOOD_PER_ITERATION` whole
 berries. Health is a **whole-day buffer**, not a count of individual berries.
 
 ```text
-meal = min(agent.berries, FOOD_PER_ITERATION)
+per_berry = cooked ? COOKED_NUTRITION_PER_BERRY : RAW_NUTRITION_PER_BERRY
+berries_needed = ceil(FOOD_PER_ITERATION / per_berry)
+meal = min(agent.berries, berries_needed)
 agent.berries -= meal
-agent.unmet_food = FOOD_PER_ITERATION - meal
+nutrition = min(FOOD_PER_ITERATION, meal * per_berry)
+agent.unmet_food = max(0, FOOD_PER_ITERATION - nutrition)
 ```
 
-If the ration is full:
+If the ration is full (`unmet_food == 0`):
 
 ```text
 health = min(MAX_HEALTH, health + HEAL_PER_MEAL)
@@ -302,17 +335,42 @@ Otherwise the day is short:
 health -= STARVATION_RATE
 ```
 
+With the defaults the daily requirement is two nutrition units: a raw berry
+gives one unit, so two raw berries make a meal; a cooking fire doubles the
+value, so one cooked berry makes the same meal. A villager with only one berry
+and no fire is one unit short and loses one health.
+
 Death is `health <= 0`. With the defaults (`MAX_HEALTH = 4`,
-`STARTING_HEALTH = 4`, `FOOD_PER_ITERATION = 6`, `HEAL_PER_MEAL = 1`,
+`STARTING_HEALTH = 4`, `FOOD_PER_ITERATION = 2`, `HEAL_PER_MEAL = 1`,
 `STARVATION_RATE = 1`), a full-health agent survives exactly four days without
 food, and a full day's ration restores one point of health up to the maximum. A
 short day costs one point regardless of how many berries were missing. The
-four-day buffer is deliberate: missing the six-berry ration creates immediate
-early-game scarcity and a reason to barter instead of a ten-day cushion.
+four-day buffer is deliberate: missing the two-unit ration creates early-game
+pressure and a reason to barter instead of a ten-day cushion.
 
 Dead agents do not gather, gift, trade, or eat. Their goods remain in their
 inventory and are still counted in world totals; their crates continue to wear
 out and their unprotected berries continue to spoil.
+
+### Firewood and cooking
+
+`FEATURES.FIREWOOD` makes a cooking fire a recurring household need. One whole
+wood block keeps the hearth burning for `FIREWOOD.DAYS_PER_WOOD` days. Each
+agent tracks `fire_days_remaining`; when it reaches zero, the agent burns one
+block if it has one, resetting the counter. A fresh agent starts with a fire
+already lit, so it has a few days to acquire fuel.
+
+If no fire is available, the day's meal is raw and each berry gives
+`RAW_NUTRITION_PER_BERRY` instead of `COOKED_NUTRITION_PER_BERRY`. Wood remains
+fully tradeable: a hungry villager may sell its last block for food and eat
+raw, which is a real trade-off rather than a ban. Wood that is not sold is
+either burned or used for crates.
+
+The feature is on by default with a seven-day fire. Ten villagers then need
+about 1.4 blocks a day and fifty need about seven, a steady flow beside the
+lumpy one-time demand for crate material. With the two-unit ration the village
+can meet that flow and wood specialists survive; shorter fires burn the wood
+stock faster without adding calories.
 
 ## Storage, crates, and wear
 
@@ -336,12 +394,10 @@ subject to capacity:
 reserve_target = min(capacity, RESERVE_DAYS * FOOD_PER_ITERATION)
 ```
 
-With two days and a six-berry ration the desired reserve is twelve berries. One
-crate can hold only ten, so the effective target is ten; two crates hold twelve
-of their twenty slots, and the second crate is useful without being filled to
-the brim. A small
-per-villager `RESERVE_JITTER` varies the target, so stocks differ across the
-population.
+With two days and a two-unit ration the desired reserve is four berries. One
+crate holds ten, so a single crate covers the reserve with room to spare. A
+small per-villager `RESERVE_JITTER` varies the target, so stocks differ across
+the population.
 
 Villagers do not top up a few berries every single day. They refill in a batch
 only when the larder falls below `REFILL_FRACTION` of the reserve target, and
@@ -358,14 +414,17 @@ to be ready when a crate wears out.
 Crafting one crate requires `WOOD_PER_CONTAINER` raw wood and:
 
 ```text
-craft_minutes = BASE_CRAFT_MINUTES / wood_skill
+craft_minutes = BASE_CRAFT_MINUTES / wood_skill ** CRAFT_SKILL_EXPONENT
 ```
 
-`BASE_CRAFT_MINUTES` is 100, so a wood worker at skill 1 builds a crate in one
-day, a top chopper does it in about 70 minutes, and a weak carpenter takes two
-or three days. `craft_progress` carries partial minutes between iterations. On
-completion, the raw wood is consumed, a crate with durability 1.0 is added, and
-the remaining craft minutes carry forward.
+`BASE_CRAFT_MINUTES` is 140 and `CRAFT_SKILL_EXPONENT` is 2.0. A top chopper at
+wood skill 1.45 builds a crate in about 67 minutes, a median wood worker at 1.05
+takes about 127 minutes, and a berry specialist at the 0.45 wood floor needs
+about 690 minutes, or roughly seven full days. Carpentry is therefore a wood
+specialist's trade: a berry picker can build a crate eventually, but doing it
+alone costs most of a week. `craft_progress` carries partial minutes between
+iterations. On completion, the raw wood is consumed, a crate with durability
+1.0 is added, and the remaining craft minutes carry forward.
 
 Crates are perishable. Every iteration a crate loses:
 
@@ -625,7 +684,7 @@ until they wear out or spoil, so a death never silently deletes resources.
 
 1. Reset per-iteration observations.
 2. Optional shock roll; set berry and wood regeneration factors.
-3. Regenerate the commons as whole units, then record
+3. Deliver the commons regrowth scheduled `REGEN_LAG_DAYS` ago, then record
    `berries_commons_pct` and `wood_commons_pct` for the harvest.
 4. Settle due formal loans first (preserving a living berry debtor's daily
    meal), then repay soft gift obligations when possible.
@@ -637,12 +696,15 @@ until they wear out or spoil, so a death never silently deletes resources.
    beliefs; batch all belief and gossip updates for tick `t + 1`.
 8. Optional credit origination.
 9. Record each living agent's post-trade holdings.
-10. Eat and update health; log any deaths.
+10. If firewood is on, burn a block when the hearth has gone out; eat the meal,
+    apply cooked or raw nutrition, and update health; log any deaths.
 11. Apply crate wear and berry spoilage to every agent, including the dead.
 12. Optional trust decay.
 13. Clamp stocks to non-negative whole values and health to
     `[0, MAX_HEALTH]`.
-14. Record metrics and an agent snapshot.
+14. Schedule today's regrowth from the closing stock: queue it for
+    `REGEN_LAG_DAYS` later (berries three days, wood zero).
+15. Record metrics and an agent snapshot.
 
 ## Conservation ledger
 
@@ -651,7 +713,7 @@ Let `B = sum(agent.berries) + commons_berries` and
 
 | Process | Berries | Wood | Notes |
 | --- | --- | --- | --- |
-| Commons regeneration | **source** | **source** | Adds whole units up to `REGENERATION`, capped by `CAPACITY`. |
+| Commons regeneration | **source** | **source** | Adds the whole amount queued at close of day `t - REGEN_LAG_DAYS`, capped by `CAPACITY`; the scheduled amount is at most `REGENERATION` and the day's gap. |
 | Gathering | moves + **sink** | moves + **sink** | Usable goods move from commons to the agent; extraction waste is a sink. |
 | Gift | conserved | unchanged | The giver loses exactly what the receiver gains. |
 | Barter | conserved | conserved | Whole berries move against whole wood or finished crates at agreed prices. |
@@ -659,6 +721,7 @@ Let `B = sum(agent.berries) + commons_berries` and
 | Loan repayment | conserved | conserved | The borrower returns exactly the agreed amount of the loan good. |
 | Default | conserved | conserved | Collateral and estate goods move to the lender; a shortfall is a claim loss, not a goods sink. |
 | Carpentry | unchanged | **sink** | Consumes `WOOD_PER_CONTAINER` raw wood and adds one finished crate. |
+| Firewood | unchanged | **sink** | Living agents burn one whole block when `fire_days_remaining` reaches zero. |
 | Eating | **sink** | unchanged | Living agents consume up to `FOOD_PER_ITERATION` whole berries. |
 | Spoilage | **sink** | unchanged | Whole berries above storage capacity, plus optional stored spoilage. |
 | Raw wood wear | unchanged | **sink** | Whole blocks lost to wear, including on dead agents. |
@@ -687,6 +750,7 @@ Flags live under `FEATURES`:
 | `CREDIT` | `false` | Deferred-payment loans of wood, berries, or crate capacity; mode is `CREDIT.MODE`. |
 | `STORAGE` | `true` | Finished crates provide storage capacity. |
 | `SPOILAGE` | `true` | Unprotected berries spoil at the end of the iteration. |
+| `FIREWOOD` | `true` | A cooking fire doubles berry nutrition; one wood block lasts `FIREWOOD.DAYS_PER_WOOD` days. |
 | `TRUST` | `false` | Public credit reputation. Auto-enabled by `CREDIT` and `RECIPROCITY`. |
 | `RECIPROCITY` | `false` | Gifts create soft zero-interest obligations. Auto-enables `GIFTING` and `TRUST`. |
 | `SHOCKS` | `false` | Temporary droughts reduce commons regeneration. |
@@ -697,7 +761,7 @@ example:
 - `STORAGE: false`, `SPOILAGE: true` — a harsh world where only today's food
   can be carried.
 - `SPOILAGE: false` — berries keep indefinitely, so wood has no preservation
-  value and barter demand for it disappears.
+  value; with `FIREWOOD: false` barter demand for it disappears.
 - `TRADE: false` — self-sufficiency; agents use the priority heuristic and
   surplus time is left idle after their targets are met.
 - `GIFTING: true` — one-way berry transfers beside barter.

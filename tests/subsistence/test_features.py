@@ -113,6 +113,15 @@ def test_shocks_reduce_commons_regeneration_and_are_logged():
     world = SubsistenceWorld(
         feature_config(
             FEATURES={"SHOCKS": True},
+            COMMONS={
+                "SCALE_WITH_AGENTS": False,
+                "BERRIES": {
+                    "INITIAL": 1000,
+                    "CAPACITY": 3000,
+                    "REGENERATION": 120.0,
+                    "REGEN_LAG_DAYS": 3,
+                },
+            },
             SHOCKS={
                 "PROBABILITY": 1.0,
                 "DURATION_RANGE": [2, 2],
@@ -126,7 +135,9 @@ def test_shocks_reduce_commons_regeneration_and_are_logged():
     assert world.shock_log
     assert world.metrics_history[0]["shock_active"] == 1
     assert world.metrics_history[0]["shocks"] == 1
-    assert world.metrics_history[0]["commons_regenerated_berries"] < 120
+    # The drought halves the 120-unit schedule to 60; the 3-day lag means it
+    # appears on the bushes later rather than on day one.
+    assert world.metrics_history[0]["commons_scheduled_berries"] == 60
 
 
 def test_trust_decay_pulls_reputation_back_to_default():

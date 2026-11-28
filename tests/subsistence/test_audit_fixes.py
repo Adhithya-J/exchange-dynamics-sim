@@ -11,6 +11,9 @@ from worlds.subsistence.world import CONFIG, SubsistenceWorld
 def make_world(**overrides) -> SubsistenceWorld:
     config = deepcopy(CONFIG)
     config["SIMULATION"].update({"AGENTS": 2, "RANDOM_SEED": 3})
+    # These scenarios are about debt settlement, so keep the older six-berry
+    # ration rather than the current two-unit nutrition requirement.
+    config["AGENTS"]["FOOD_PER_ITERATION"] = 6
     features = overrides.pop("FEATURES", {})
     config["FEATURES"].update(features)
     for section, values in overrides.items():

@@ -32,6 +32,9 @@ def small_world() -> SubsistenceWorld:
 def credit_world() -> SubsistenceWorld:
     config = deepcopy(CONFIG)
     config["SIMULATION"].update({"AGENTS": 8, "RANDOM_SEED": 3})
+    # Keep the older six-berry ration so the loan event in this fixture stays
+    # unambiguous.
+    config["AGENTS"]["FOOD_PER_ITERATION"] = 6
     config["FEATURES"].update(
         {
             "CREDIT": True,
